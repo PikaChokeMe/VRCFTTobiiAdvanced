@@ -1,4 +1,4 @@
 ﻿{
-  "noise_filter_samples": 15,
+  "noise_filter_samples": 7,
   "brokeneye_port": 5555
 }

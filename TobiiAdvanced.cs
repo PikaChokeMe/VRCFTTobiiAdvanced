@@ -12,8 +12,12 @@ public class TobiiAdvanced : ExtTrackingModule
 {
     private BrokenEye.Client? _beClient;
     private Tobii.Client? _tobiiClient;
-    private LowPassFilter? _noiseFilterRight;
-    private LowPassFilter? _noiseFilterLeft;
+    
+    // Changed: Declare four filters, one for each axis of each eye.
+    private LowPassFilter? _noiseFilterRightX;
+    private LowPassFilter? _noiseFilterRightY;
+    private LowPassFilter? _noiseFilterLeftX;
+    private LowPassFilter? _noiseFilterLeftY;
 
     public override (bool SupportsEye, bool SupportsExpression) Supported => (true, false);
 
@@ -32,8 +36,11 @@ public class TobiiAdvanced : ExtTrackingModule
         {
             Logger.LogInformation("Creating noise filters...");
 
-            _noiseFilterRight = new LowPassFilter(config.NoiseFilterSamples);
-            _noiseFilterLeft = new LowPassFilter(config.NoiseFilterSamples);
+            // Changed: Initialize four filters instead of two.
+            _noiseFilterRightX = new LowPassFilter(config.NoiseFilterSamples);
+            _noiseFilterRightY = new LowPassFilter(config.NoiseFilterSamples);
+            _noiseFilterLeftX = new LowPassFilter(config.NoiseFilterSamples);
+            _noiseFilterLeftY = new LowPassFilter(config.NoiseFilterSamples);
         }
 
         Logger.LogInformation("Try use BrokenEye API...");
@@ -84,69 +91,74 @@ public class TobiiAdvanced : ExtTrackingModule
 
     private double _minValidPupilDiameterMm = 999f;
 
+    private long _lastFrameTicks = 0;
+
     public override void Update()
     {
-        var task = _eyeDataChannel.Reader.ReadAsync().AsTask();
-        // We block the loop and wait for data, since a wasted spinning loop eats up a lot of CPU.
-        task.Wait(TimeSpan.FromMilliseconds(100));
-
-        var data = task.Result;
-
-        if (data.Left.GazeDirectionIsValid)
-            UnifiedTracking.Data.Eye.Left.Gaze = data.Left.GazeDirection.ToVRCFT().FlipXCoordinates();
-
-        if (data.Right.GazeDirectionIsValid)
-            UnifiedTracking.Data.Eye.Right.Gaze = data.Right.GazeDirection.ToVRCFT().FlipXCoordinates();
-
-        if (_beClient?.IsConnected() ?? false)
+        // Kept: This non-blocking read is a major improvement and prevents freezes.
+        if (_eyeDataChannel.Reader.TryRead(out var data))
         {
-            var leftOpenness = data.Left.Openness;
-            if (_noiseFilterLeft != null)
-                leftOpenness = _noiseFilterLeft.FilterValue(leftOpenness);
+            _lastFrameTicks = Environment.TickCount64;
 
-            var rightOpenness = data.Right.Openness;
-            if (_noiseFilterRight != null)
-                rightOpenness = _noiseFilterRight.FilterValue(rightOpenness);
+            // Changed: Apply gaze data and then filter it correctly.
+            if (data.Left.GazeDirectionIsValid)
+            {
+                var gaze = data.Left.GazeDirection.ToVRCFT().FlipXCoordinates();
+                if (_noiseFilterLeftX != null && _noiseFilterLeftY != null)
+                {
+                    gaze.x = _noiseFilterLeftX.FilterValue(gaze.x);
+                    gaze.y = _noiseFilterLeftY.FilterValue(gaze.y);
+                }
+                UnifiedTracking.Data.Eye.Left.Gaze = gaze;
+            }
+
+            if (data.Right.GazeDirectionIsValid)
+            {
+                var gaze = data.Right.GazeDirection.ToVRCFT().FlipXCoordinates();
+                if (_noiseFilterRightX != null && _noiseFilterRightY != null)
+                {
+                    gaze.x = _noiseFilterRightX.FilterValue(gaze.x);
+                    gaze.y = _noiseFilterRightY.FilterValue(gaze.y);
+                }
+                UnifiedTracking.Data.Eye.Right.Gaze = gaze;
+            }
 
             if (data.Left.OpennessIsValid)
-                UnifiedTracking.Data.Eye.Left.Openness = leftOpenness;
-
+                UnifiedTracking.Data.Eye.Left.Openness = data.Left.Openness;
             if (data.Right.OpennessIsValid)
-                UnifiedTracking.Data.Eye.Right.Openness = rightOpenness;
+                UnifiedTracking.Data.Eye.Right.Openness = data.Right.Openness;
+
+            if (data.Left.PupilDiameterIsValid)
+                UnifiedTracking.Data.Eye.Left.PupilDiameter_MM = data.Left.PupilDiameterMm;
+            if (data.Right.PupilDiameterIsValid)
+                UnifiedTracking.Data.Eye.Right.PupilDiameter_MM = data.Right.PupilDiameterMm;
+
+            // Kept: This is good logic for maintaining pupil dilation state.
+            const float minPupilDiameterThreshold = 1f;
+            if (data.Left.PupilDiameterIsValid && data.Right.PupilDiameterIsValid &&
+                data.Left.PupilDiameterMm > minPupilDiameterThreshold &&
+                data.Right.PupilDiameterMm > minPupilDiameterThreshold)
+            {
+                _minValidPupilDiameterMm = Math.Min(_minValidPupilDiameterMm,
+                    (data.Left.PupilDiameterMm + data.Right.PupilDiameterMm) / 2.0);
+            }
+            if (data.Left.PupilDiameterIsValid || data.Right.PupilDiameterIsValid)
+            {
+                UnifiedTracking.Data.Eye._minDilation = (float)_minValidPupilDiameterMm;
+            }
+
+            UpdateEyeExpressions(ref UnifiedTracking.Data.Shapes, data);
         }
         else
         {
-            UnifiedTracking.Data.Eye.Left.Openness = data.Left.OpennessIsValid ? data.Left.Openness : 1f;
-            UnifiedTracking.Data.Eye.Right.Openness = data.Right.OpennessIsValid ? data.Right.Openness : 1f;
+            // Kept: This fallback prevents eyes getting stuck when data stream stops.
+            var age = Environment.TickCount64 - _lastFrameTicks;
+            if (age > 1000)
+            {
+                UnifiedTracking.Data.Eye.Left.Openness = 1f;
+                UnifiedTracking.Data.Eye.Right.Openness = 1f;
+            }
         }
-
-        if (data.Left.PupilDiameterIsValid)
-            UnifiedTracking.Data.Eye.Left.PupilDiameter_MM = data.Left.PupilDiameterMm;
-
-        if (data.Right.PupilDiameterIsValid)
-            UnifiedTracking.Data.Eye.Right.PupilDiameter_MM = data.Right.PupilDiameterMm;
-
-        // Overwrite the minimum pupil diameter, since if the headset is removed, VRCFT will set it to 0
-        // it will no longer be updated, even if the headset is put on again.
-        // So I'll overwrite the min diameter it is used independently every update, if it is valid and greater
-        // than the minimum threshold.
-        const float minPupilDiameterThreshold = 1f;
-        if (data.Left.PupilDiameterIsValid
-            && data.Right.PupilDiameterIsValid
-            && data.Left.PupilDiameterMm > minPupilDiameterThreshold
-            && data.Right.PupilDiameterMm > minPupilDiameterThreshold
-           )
-        {
-            _minValidPupilDiameterMm = Math.Min(_minValidPupilDiameterMm,
-                (data.Left.PupilDiameterMm + data.Right.PupilDiameterMm) / 2.0);
-        }
-
-        if (data.Left.PupilDiameterIsValid || data.Right.PupilDiameterIsValid)
-        {
-            UnifiedTracking.Data.Eye._minDilation = (float)_minValidPupilDiameterMm;
-        }
-
-        UpdateEyeExpressions(ref UnifiedTracking.Data.Shapes, data);
     }
 
     private void UpdateEyeExpressions(ref UnifiedExpressionShape[] data, EyeData external)

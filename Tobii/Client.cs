@@ -21,7 +21,7 @@ public class Client : IDisposable
         _logger = logger;
     }
 
-    public bool Connect()
+    public bool Connect(bool forceConsumer = false)
     {
         var assemblyPath = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
         if (assemblyPath == null)
@@ -49,6 +49,7 @@ public class Client : IDisposable
 
             var licensePath = Path.Combine(assemblyPath, "license.json");
             bool hasLicense = File.Exists(licensePath);
+            if (forceConsumer) hasLicense = false;
 
             var firstUrl = dev.First();
             _logger.LogInformation($"Connecting to first device: {firstUrl}...");
@@ -107,7 +108,7 @@ public class Client : IDisposable
             }
 
             const int delay = 1000 / 120; // 120hz update rate
-            await Task.Delay(TimeSpan.FromMicroseconds(delay));
+            await Task.Delay(TimeSpan.FromMilliseconds(delay));
         }
     }
 

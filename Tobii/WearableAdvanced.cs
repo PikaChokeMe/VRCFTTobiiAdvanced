@@ -50,13 +50,17 @@ public class WearableAdvanced : ITobiiEyeData
 
         if (res != tobii_error_t.TOBII_ERROR_NO_ERROR)
         {
-            throw new Exception("Wait for callbacks: " + res);
+            Interop.tobii_device_clear_callback_buffers(_device);
+            Interop.tobii_device_reconnect(_device);
+            return;
         }
 
         res = Interop.tobii_device_process_callbacks(_device);
         if (res != tobii_error_t.TOBII_ERROR_NO_ERROR)
         {
-            throw new Exception("Process callbacks: " + res);
+            Interop.tobii_device_clear_callback_buffers(_device);
+            Interop.tobii_device_reconnect(_device);
+            return;
         }
     }
 

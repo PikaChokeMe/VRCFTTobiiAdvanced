@@ -3,6 +3,7 @@ using System.Net.Sockets;
 using System.Text;
 using Microsoft.Extensions.Logging;
 using System.Text.Json;
+using Microsoft.Extensions.Logging;
 
 namespace TobiiAdvanced.BrokenEye;
 
@@ -11,8 +12,8 @@ public class Client : IDisposable
     private readonly ILogger _logger;
     private TcpClient? _client;
     private IPAddress? _ipAddress;
-    private short _port;
-    private readonly CancellationTokenSource _cancellationTokenSource = new();
+    private int _port;
+    private readonly CancellationTokenSource _cts = new();
 
     public event Action<EyeData>? OnData;
 
@@ -21,158 +22,124 @@ public class Client : IDisposable
         _logger = logger;
     }
 
-    public bool Connect(string ip, int port)
+    public bool Connect(string host, int port)
     {
-        _client = new TcpClient();
-        _ipAddress = IPAddress.Parse(ip);
-        _port = Convert.ToInt16(port);
-
-        _logger.LogInformation($"Connecting to {ip}:{port}...");
-
-        try
+        if (!IPAddress.TryParse(host, out _ipAddress))
         {
-            var result = _client.ConnectAsync(_ipAddress, _port).Wait(TimeSpan.FromSeconds(3));
-            if (!result)
-            {
-                _logger.LogError("Failed to connect to server");
-                return false;
-            }
+            // Allow DNS too
+            var addresses = Dns.GetHostAddresses(host);
+            _ipAddress = addresses.FirstOrDefault();
         }
-        catch (Exception e)
+        if (_ipAddress is null)
         {
-            _logger.LogError($"Failed to connect to server ({e.Message})");
+            _logger.LogError("BrokenEye: could not resolve host {Host}", host);
             return false;
         }
+        _port = port;
 
-        _logger.LogInformation("Connected to server");
-
-        Task.Run(HandleAsyncData, _cancellationTokenSource.Token);
-
-        return true;
-    }
-
-    private async void HandleAsyncData()
-    {
-        var reconnectAttempts = 0;
-        const int maxReconnectAttempts = 50;
-
-        while (true)
-        {
-            // Try to reconnect every 5 seconds
-            try
-            {
-                if (reconnectAttempts > maxReconnectAttempts)
-                {
-                    _logger.LogError(
-                        $"Failed to reconnect to server after {maxReconnectAttempts} attempts, giving up :(");
-                    return;
-                }
-
-                if (_client is not { Connected: true })
-                {
-                    _logger.LogInformation("Reconnecting to server...");
-
-                    _client?.Close();
-                    _client = new TcpClient();
-
-                    reconnectAttempts++;
-
-                    _client.ConnectAsync(_ipAddress!, _port).Wait(TimeSpan.FromSeconds(3));
-
-                    _logger.LogInformation("Reconnected to server");
-
-                    reconnectAttempts = 0;
-                }
-            }
-            catch (Exception e)
-            {
-                _logger.LogError($"Failed to reconnect to server, retrying in 5 seconds... ({e.Message})");
-                await Task.Delay(TimeSpan.FromSeconds(5));
-            }
-
-            if (_client == null)
-            {
-                continue;
-            }
-
-            // Process stream
-            try
-            {
-                var stream = _client.GetStream();
-                stream.ReadTimeout = 10000;
-                stream.WriteTimeout = 10000;
-
-                // Request advanced data stream
-                const byte requestId = 0x00;
-                var request = new Memory<byte>(new[] { requestId });
-                await stream.WriteAsync(request);
-
-                while (true)
-                {
-                    await ReadData(stream, requestId);
-                }
-            }
-            catch (Exception e)
-            {
-                _logger.LogError($"Failed to read data from server ({e.Message})");
-            }
-        }
-    }
-
-    private async Task ReadData(Stream stream, byte requestId)
-    {
-        // Read id(1 byte) and length (4 bytes big endian)
-        var buffer = new byte[5];
-        var read = await stream.ReadAsync(buffer);
-        if (read != buffer.Length)
-        {
-            throw new Exception("Failed to read data");
-        }
-
-        var id = buffer[0];
-        if (id != requestId)
-        {
-            throw new Exception("Invalid response id");
-        }
-
-        var lengthBytes = buffer[1..];
-        var length = BitConverter.ToUInt32(lengthBytes);
-
-        var data = new byte[length];
-        read = await stream.ReadAsync(data);
-        if (read != length)
-        {
-            throw new Exception("Failed to read data");
-        }
-
-        var jsonString = Encoding.UTF8.GetString(data);
-
+        // Attempt an initial connection synchronously so we can report success/failure
         try
         {
-            EyeData? eyeDataValue = JsonSerializer.Deserialize<EyeData>(jsonString);
-            if (!eyeDataValue.HasValue)
-            {
-                throw new Exception("Failed to deserialize data");
-            }
-
-            var eyeData = eyeDataValue.Value;
-            OnData?.Invoke(eyeData);
+            _client = new TcpClient { NoDelay = true };
+            using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+            connectCts.CancelAfter(TimeSpan.FromSeconds(3));
+            _client.ConnectAsync(_ipAddress, _port, connectCts.Token).GetAwaiter().GetResult();
+            _ = Task.Run(() => RunAsync(_cts.Token));
+            return true;
         }
-        catch (Exception e)
+        catch (Exception ex)
         {
-            _logger.LogError($"Failed to deserialize data ({e.Message}): {jsonString}");
-            throw;
+            _logger.LogWarning("BrokenEye initial connect failed: {Message}", ex.Message);
+            // Still start background supervisor so we can reconnect later
+            _ = Task.Run(() => RunAsync(_cts.Token));
+            return false;
         }
     }
+
+    private async Task RunAsync(CancellationToken ct)
+    {
+        var backoff = TimeSpan.FromMilliseconds(200);
+
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                if (_client is null || !_client.Connected)
+                {
+                    _client?.Close();
+                    _client = new TcpClient { NoDelay = true };
+                    using var connectCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                    connectCts.CancelAfter(TimeSpan.FromSeconds(3));
+                    await _client.ConnectAsync(_ipAddress!, _port, connectCts.Token);
+                    backoff = TimeSpan.FromMilliseconds(200);
+                }
+
+                using var stream = _client.GetStream();
+                // Request processed gaze stream (id 0x00)
+                await stream.WriteAsync(new byte[] { 0x00 }, ct);
+                await stream.FlushAsync(ct);
+
+                while (!ct.IsCancellationRequested)
+                {
+                    // Expect: [id=0x00][len:4 little-endian][json bytes...]
+                    var idBuf = await ReadExactlyAsync(stream, 1, ct);
+                    if (idBuf[0] != 0x00)
+                        throw new IOException($"Unexpected message id {idBuf[0]}");
+
+                    var lenBuf = await ReadExactlyAsync(stream, 4, ct);
+                    uint len = System.Buffers.Binary.BinaryPrimitives.ReadUInt32LittleEndian(lenBuf);
+                    if (len == 0 || len > 1_000_000)
+                        throw new IOException($"Invalid payload length {len}");
+
+                    var payload = await ReadExactlyAsync(stream, (int)len, ct);
+
+                    try
+                    {
+                        EyeData? data = JsonSerializer.Deserialize<EyeData>(payload);
+                        if (data.HasValue)
+                            OnData?.Invoke(data.Value);
+                    }
+                    catch (JsonException jx)
+                    {
+                        _logger.LogWarning("BrokenEye JSON parse error: {Message}", jx.Message);
+                        // Bad frame? Skip without reconnecting.
+                        continue;
+                    }
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                break;
+            }
+            catch (Exception ex)
+            {
+                _logger.LogWarning("BrokenEye loop error: {Message}", ex.Message);
+                try { _client?.Close(); } catch { }
+                await Task.Delay(backoff, ct);
+                // Exponential backoff up to 5s
+                backoff = TimeSpan.FromMilliseconds(Math.Min(backoff.TotalMilliseconds * 2, 5000));
+            }
+        }
+    }
+
+    private static async Task<byte[]> ReadExactlyAsync(NetworkStream stream, int length, CancellationToken ct)
+    {
+        var buf = new byte[length];
+        int offset = 0;
+        while (offset < length)
+        {
+            int read = await stream.ReadAsync(buf.AsMemory(offset, length - offset), ct);
+            if (read == 0) throw new IOException("Socket closed");
+            offset += read;
+        }
+        return buf;
+    }
+
+    public bool IsConnected() => _client?.Connected ?? false;
 
     public void Dispose()
     {
-        _cancellationTokenSource.Cancel();
-        _client?.Close();
-    }
-
-    public bool IsConnected()
-    {
-        return  _client?.Connected ?? false;
+        _cts.Cancel();
+        try { _client?.Close(); } catch { }
     }
 }
