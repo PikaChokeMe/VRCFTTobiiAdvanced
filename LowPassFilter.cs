@@ -8,37 +8,48 @@ namespace TobiiAdvanced
 {
     public class LowPassFilter
     {
-        private readonly float[] _samples;
-        private int _index;
+        private float[] _samples;
+        private int _idx;
+        private int _filled;
+        private float _sum;
+
+        public int Window { get; private set; }
+        public float Last { get; private set; }
 
         public LowPassFilter(int count)
         {
-            _samples = new float[count - 1];
-            for (var i = 0; i < count - 1; i++)
-            {
-                _samples[i] = 0.0f;
-            }
+            Window = Math.Max(1, count);
+            _samples = new float[Window];
+            Reset(0f);
         }
 
-        private float Sum()
+        // Reinitialize filter to a known value (good on reconnect/recenter)
+        public void Reset(float value)
         {
-            float weight = 0;
-            foreach (var sample in _samples)
-            {
-                weight += sample;
-            }
-            return weight;
+            _idx = 0;
+            _filled = Window;
+            _sum = value * Window;
+            Last = value;
+            for (int i = 0; i < Window; i++) _samples[i] = value;
         }
 
         public float FilterValue(float newValue)
         {
-            _index++;
-            if (_samples.Length == _index)
-                _index = 0;
+            if (float.IsNaN(newValue) || float.IsInfinity(newValue))
+                return Last; // ignore junk, keep prior output
 
-            _samples[_index] = newValue;
+            // circular buffer: subtract outgoing, add incoming
+            _sum -= _samples[_idx];
+            _samples[_idx] = newValue;
+            _sum += newValue;
 
-            return Sum() / _samples.Length;
+            _idx++;
+            if (_idx == Window) _idx = 0;
+            if (_filled < Window) _filled++;
+
+            Last = _sum / _filled;     // correct average during warmup
+            return Last;
         }
     }
 }
+
